@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Network Check</title>
+<style>
+  :root{--bg:#f6f7f9;--card:#fff;--fg:#1b1f24;--muted:#5d6670;--line:#e2e5e9;--pass:#1a7f37;--fail:#cf222e;--warn:#9a6700;--accent:#0969da}
+  @media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--muted:#8b949e;--line:#30363d;--pass:#3fb950;--fail:#f85149;--warn:#d29922;--accent:#4493f8}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  main{max-width:720px;margin:0 auto;padding:24px 16px 48px}
+  h1{font-size:22px;margin:0 0 4px}
+  p.sub{color:var(--muted);margin:0 0 18px}
+  button{font:inherit;padding:10px 16px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.5;cursor:default}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:8px}
+  .head{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+  .name{font-weight:600}
+  .detail{color:var(--muted);font-size:13px;margin-top:2px}
+  .st{font-weight:700;font-size:13px;white-space:nowrap}
+  .pass{color:var(--pass)}.fail{color:var(--fail)}.warn{color:var(--warn)}.wait{color:var(--muted)}
+  #verdict .card{border-left:4px solid var(--accent)}
+  #verdict h2{font-size:17px;margin:20px 0 8px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Network Check</h1>
+  <p class="sub">Tests which phone-mirror pairing options can get through this network. Nothing is sent anywhere, and IP addresses are never shown.</p>
+  <div class="row">
+    <button id="run" class="primary">Run checks</button>
+    <button id="copy" disabled>Copy results</button>
+  </div>
+  <div id="list"></div>
+  <div id="verdict"></div>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const list = $('#list'), verdictEl = $('#verdict');
+const results = {};
+
+function timeout(p, ms, label) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label || 'timed out')), ms))]);
+}
+
+function card(id, name) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.innerHTML = `<div class="head"><span class="name"></span><span class="st wait">checking…</span></div><div class="detail"></div>`;
+  el.querySelector('.name').textContent = name;
+  list.appendChild(el);
+  return el;
+}
+
+function setCard(el, status, detail) {
+  const st = el.querySelector('.st');
+  st.className = 'st ' + status;
+  st.textContent = {pass:'PASS', fail:'FAIL', warn:'UNSURE'}[status];
+  el.querySelector('.detail').textContent = detail;
+}
+
+async function fetchText(url) {
+  const r = await timeout(fetch(url, {cache:'no-store'}), 8000);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.text();
+}
+
+async function noCors(url) {
+  await timeout(fetch(url, {mode:'no-cors', cache:'no-store'}), 8000);
+}
+
+function loadScript(src, check) {
+  return timeout(new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => check() ? res() : rej(new Error('loaded but not real (maybe a proxy block page)'));
+    s.onerror = () => rej(new Error('blocked or unreachable'));
+    document.head.appendChild(s);
+  }), 10000);
+}
+
+function rnd(n) { return Array.from(crypto.getRandomValues(new Uint8Array(n)), b => (b % 36).toString(36)).join(''); }
+
+// Gathers ICE candidates and returns counts by type. Never exposes addresses.
+async function gather(config, ms = 7000) {
+  const pc = new RTCPeerConnection(config);
+  const types = {host:0, srflx:0, relay:0, prflx:0};
+  const protos = new Set();
+  pc.createDataChannel('probe');
+  const done = new Promise(res => {
+    pc.onicecandidate = e => {
+      if (!e.candidate) return res();
+      const c = e.candidate.candidate;
+      const t = (c.match(/ typ (\w+)/) || [])[1];
+      const proto = (c.match(/ (udp|tcp) /i) || [])[1];
+      if (t && t in types) types[t]++;
+      if (proto && t !== 'host') protos.add(proto.toLowerCase());
+    };
+    pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') res(); };
+  });
+  await pc.setLocalDescription(await pc.createOffer());
+  await Promise.race([done, new Promise(r => setTimeout(r, ms))]);
+  pc.close();
+  return {types, protos:[...protos]};
+}
+
+const checks = [
+  ['pages', 'Opened from GitHub Pages (github.io)', async () => {
+    if (location.hostname.endsWith('github.io')) return ['pass', 'This page loaded from github.io, so Pages hosting works here.'];
+    return ['warn', 'Not opened from github.io. Upload this file to GitHub Pages and open it from there for this check to mean anything.'];
+  }],
+  ['github', 'GitHub API (api.github.com)', async () => {
+    await fetchText('https://api.github.com/zen');
+    return ['pass', 'Reachable. Could be used as a backup pairing channel.'];
+  }],
+  ['cdn', 'Script CDNs (jsDelivr / unpkg)', async () => {
+    const ok = [];
+    for (const [n, u] of [['jsDelivr','https://cdn.jsdelivr.net/npm/peerjs@1/package.json'],['unpkg','https://unpkg.com/peerjs@1/package.json']]) {
+      try { JSON.parse(await fetchText(u)); ok.push(n); } catch {}
+    }
+    if (ok.length === 2) return ['pass', 'Both reachable. The mirror page can load its libraries.'];
+    if (ok.length === 1) return ['pass', ok[0] + ' reachable. Enough to load libraries.'];
+    throw new Error('Neither CDN reachable. Libraries would need to be bundled into the repo.');
+  }],
+  ['peerHttp', 'PeerJS server (HTTPS)', async () => {
+    const t = await fetchText('https://0.peerjs.com/peerjs/id?ts=' + Date.now());
+    if (!t.trim()) throw new Error('empty reply');
+    return ['pass', 'PeerJS public server answered over HTTPS.'];
+  }],
+  ['peerWs', 'PeerJS server (WebSocket)', async () => {
+    await timeout(new Promise((res, rej) => {
+      const ws = new WebSocket(`wss://0.peerjs.com/peerjs?key=peerjs&id=${rnd(16)}&token=${rnd(10)}`);
+      ws.onmessage = e => { if (String(e.data).includes('OPEN')) { ws.close(); res(); } };
+      ws.onerror = () => rej(new Error('WebSocket blocked or refused'));
+      ws.onclose = ev => rej(new Error('closed early (code ' + ev.code + ')'));
+    }), 9000, 'WebSocket timed out');
+    return ['pass', 'Live connection to PeerJS works. Pairing by short code is possible.'];
+  }],
+  ['firebase', 'Firebase', async () => {
+    await loadScript('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js', () => !!window.firebase);
+    let db = true;
+    try { await noCors('https://firebaseio.com/'); } catch { db = false; }
+    if (!db) return ['warn', 'Firebase SDK loads, but the database domain looks blocked.'];
+    return ['pass', 'SDK loads and database domain answers. (Domain check is a weak signal; a proxy could still interfere.)'];
+  }],
+  ['stun', 'WebRTC direct (STUN over UDP)', async () => {
+    const g = await gather({iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun.cloudflare.com:3478']}]});
+    if (g.types.srflx > 0) return ['pass', 'UDP gets out and STUN answered. Direct peer-to-peer is possible (not guaranteed on mobile data).'];
+    if (g.types.host > 0) throw new Error('Only local candidates. UDP/STUN is blocked, so a relay (TURN) would be needed.');
+    throw new Error('No candidates at all. WebRTC may be disabled by policy.');
+  }],
+  ['turn', 'WebRTC relay (free TURN test server)', async () => {
+    const g = await gather({iceTransportPolicy:'relay', iceServers:[{
+      urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],
+      username:'openrelayproject', credential:'openrelayproject'}]}, 9000);
+    if (g.types.relay > 0) return ['pass', 'Relay works (' + (g.protos.join('/') || 'unknown') + '). Fallback path exists.'];
+    return ['warn', 'No relay. Either the network blocks it or this free test server is down, so this alone is not conclusive.'];
+  }],
+];
+
+function verdict() {
+  const ok = k => results[k] && results[k][0] === 'pass';
+  const media = ok('stun') || ok('turn');
+  const lines = [];
+  lines.push(['Video stream (WebRTC)', media ? (ok('stun') ? 'Direct UDP works. Good sign.' : 'Only the relay worked. Doable, but we need a TURN server.') : 'Blocked. None of the pairing options can work on this network as-is.', media ? 'pass' : 'fail']);
+  lines.push(['Option 1: PeerJS', ok('peerHttp') && ok('peerWs') ? (media ? 'Usable.' : 'Server reachable, but the video path is blocked.') : 'PeerJS server is blocked here.', ok('peerHttp') && ok('peerWs') && media ? 'pass' : 'fail']);
+  lines.push(['Option 2: Copy-paste codes', media ? 'Usable. Needs no extra domain.' : 'Video path is blocked.', media ? 'pass' : 'fail']);
+  lines.push(['Option 3: Firebase', ok('firebase') ? (media ? 'Usable.' : 'Reachable, but the video path is blocked.') : (results.firebase && results.firebase[0] === 'warn' ? 'Partly blocked.' : 'Blocked here.'), ok('firebase') && media ? 'pass' : (results.firebase && results.firebase[0] === 'warn' ? 'warn' : 'fail')]);
+  verdictEl.innerHTML = '<h2>Verdict</h2>';
+  for (const [n, d, s] of lines) {
+    const el = card('', n);
+    verdictEl.appendChild(el);
+    setCard(el, s, d);
+  }
+}
+
+$('#run').onclick = async () => {
+  $('#run').disabled = true; $('#copy').disabled = true;
+  list.innerHTML = ''; verdictEl.innerHTML = '';
+  const cards = checks.map(([id, name]) => [id, name, card(id, name)]);
+  await Promise.all(checks.map(async ([id, , fn], i) => {
+    const el = cards[i][2];
+    try { results[id] = await fn(); }
+    catch (e) { results[id] = ['fail', e.message || String(e)]; }
+    setCard(el, ...results[id]);
+  }));
+  verdict();
+  $('#run').disabled = false; $('#copy').disabled = false;
+};
+
+$('#copy').onclick = async () => {
+  const txt = checks.map(([id, name]) => `${(results[id]||['?'])[0].toUpperCase()} - ${name}: ${(results[id]||['',''])[1]}`).join('\n');
+  try { await navigator.clipboard.writeText(txt); $('#copy').textContent = 'Copied'; }
+  catch { prompt('Copy these results:', txt); }
+  setTimeout(() => $('#copy').textContent = 'Copy results', 1500);
+};
+</script>
+</body>
+</html>
